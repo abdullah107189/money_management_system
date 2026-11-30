@@ -5,6 +5,7 @@ import { ROLE } from '../user/user.interface';
 import { idParamSchema } from '../user/user.validation';
 import { TransactionController } from './transaction.controller';
 import {
+  allocateFromExpenseSchema,
   createTransactionSchema,
   listTransactionsQuerySchema,
   updateTransactionSchema,
@@ -43,6 +44,11 @@ router.delete(
   '/:id',
   validateRequest({ params: idParamSchema }),
   TransactionController.deleteTransaction
+);
+router.post(
+  '/:id/allocations',
+  validateRequest({ params: idParamSchema, body: allocateFromExpenseSchema }),
+  TransactionController.allocateFromExpense
 );
 
 export const TransactionRoutes = router;

@@ -19,6 +19,7 @@ export const TRANSACTION_TYPES = [
   'debt_offset',
   'bad_debt',
   'balance_adjustment',
+  'expense_allocation',
 ] as const;
 
 export type TransactionType = (typeof TRANSACTION_TYPES)[number];

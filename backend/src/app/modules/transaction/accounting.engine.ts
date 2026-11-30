@@ -143,6 +143,9 @@ export const computeTransactionEffects = (
       accountDelta = direction === 'decrease' ? -amount : amount;
       break;
     }
+    case 'expense_allocation': {
+      break;
+    }
   }
 
   return {

@@ -64,3 +64,41 @@ export const listTransactionsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(500).optional(),
   page: z.coerce.number().int().min(1).optional(),
 });
+
+export const allocateFromExpenseSchema = z
+  .object({
+    targetKind: z.enum(['category', 'person']),
+    categoryId: objectIdSchema.optional(),
+    personId: objectIdSchema.optional(),
+    quantity: z
+      .number()
+      .finite()
+      .positive('Quantity must be greater than 0')
+      .optional(),
+    amount: z
+      .number()
+      .finite()
+      .positive('Amount must be greater than 0')
+      .optional(),
+    totalItemQty: z
+      .number()
+      .finite()
+      .positive('Total item quantity must be greater than 0')
+      .optional(),
+    itemUnit: z.string().trim().max(24).optional(),
+    itemName: z.string().trim().max(80).optional(),
+    txDate: z.coerce.date().default(() => new Date()),
+    note: z.string().trim().max(500).optional(),
+  })
+  .refine(
+    (data) =>
+      data.targetKind === 'category'
+        ? Boolean(data.categoryId)
+        : Boolean(data.personId),
+    {
+      message: 'Please select a destination category or person',
+    }
+  )
+  .refine((data) => data.quantity !== undefined || data.amount !== undefined, {
+    message: 'Enter a quantity or money amount to allocate',
+  });

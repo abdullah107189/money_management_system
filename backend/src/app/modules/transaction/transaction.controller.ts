@@ -71,10 +71,25 @@ const deleteTransaction = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const allocateFromExpense = catchAsync(async (req: Request, res: Response) => {
+  const result = await TransactionServices.allocateFromExpense(
+    req.user.userId,
+    req.params.id,
+    req.body
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.CREATED,
+    success: true,
+    message: 'Share allocated successfully',
+    data: result,
+  });
+});
+
 export const TransactionController = {
   listTransactions,
   getTransaction,
   createTransaction,
   updateTransaction,
   deleteTransaction,
+  allocateFromExpense,
 };

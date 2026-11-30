@@ -24,6 +24,19 @@ export interface SplitItemInput {
   note?: string;
 }
 
+export interface AllocateFromExpenseInput {
+  targetKind: 'category' | 'person';
+  categoryId?: string;
+  personId?: string;
+  quantity?: number;
+  amount?: number;
+  totalItemQty?: number;
+  itemUnit?: string;
+  itemName?: string;
+  txDate?: Date;
+  note?: string;
+}
+
 export interface CreateTransactionInput {
   txType: TransactionType;
   amount: number;
@@ -75,6 +88,7 @@ const EXPENSE_CATEGORY_TX_TYPES: TransactionType[] = [
   'fee',
   'split_bill',
   'refund',
+  'expense_allocation',
 ];
 
 const INCOME_CATEGORY_TX_TYPES: TransactionType[] = ['income'];
@@ -438,6 +452,13 @@ const createTransaction = async (
 
   const feeAmount = input.feeAmount ?? 0;
 
+  if (input.txType === 'expense_allocation' && !input.parentTxId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Expense allocation must be linked to a parent purchase'
+    );
+  }
+
   validateTransactionRequirements({
     txType: input.txType,
     amount: resolvedAmount,
@@ -724,7 +745,7 @@ const updateTransaction = async (
   });
 
   const existingChildren =
-    nextTxType === 'split_bill'
+    nextTxType === 'split_bill' || nextTxType === 'expense'
       ? await Transaction.find({ userId, parentTxId: existing._id })
       : [];
 
@@ -738,8 +759,22 @@ const updateTransaction = async (
             note: child.note,
           }));
     validateSplitItems(nextTxType, nextAmount, splitsToValidate);
-  } else if (input.splits !== undefined && input.splits.length > 0) {
-    validateSplitItems(nextTxType, nextAmount, input.splits);
+  } else {
+    if (input.splits !== undefined && input.splits.length > 0) {
+      validateSplitItems(nextTxType, nextAmount, input.splits);
+    }
+    if (existingChildren.length > 0) {
+      const allocatedSum =
+        Math.round(
+          existingChildren.reduce((sum, child) => sum + child.amount, 0) * 100
+        ) / 100;
+      if (nextAmount < allocatedSum) {
+        throw new AppError(
+          httpStatus.BAD_REQUEST,
+          `Amount cannot be less than already allocated shares (${allocatedSum})`
+        );
+      }
+    }
   }
 
   const oldEffects = computeTransactionEffects(existing);
@@ -855,10 +890,14 @@ const deleteTransaction = async (userId: string, txId: string) => {
     throw new AppError(httpStatus.NOT_FOUND, 'Transaction not found');
   }
 
-  if (existing.parentTxId) {
+  if (
+    existing.parentTxId &&
+    existing.txType !== 'expense_allocation' &&
+    existing.paymentDetails?.method !== 'item_allocation'
+  ) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Split bill child entries cannot be deleted individually. Delete the parent split bill instead.'
+      'Split bill child entries cannot be deleted individually. Edit or delete the parent split bill instead.'
     );
   }
 
@@ -889,10 +928,235 @@ const deleteTransaction = async (userId: string, txId: string) => {
   await Transaction.deleteOne({ _id: existing._id, userId });
 };
 
+const roundTwo = (value: number): number => Math.round(value * 100) / 100;
+
+const allocateFromExpense = async (
+  userId: string,
+  parentTxId: string,
+  input: AllocateFromExpenseInput
+) => {
+  const parent = await Transaction.findOne({ _id: parentTxId, userId });
+  if (!parent) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Parent transaction not found');
+  }
+
+  if (parent.parentTxId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Cannot allocate from a child allocation entry'
+    );
+  }
+
+  if (parent.txType !== 'expense' && parent.txType !== 'split_bill') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Only expense or split bill purchases can be allocated into shares'
+    );
+  }
+
+  if (input.targetKind === 'category') {
+    await verifyReferences(userId, {
+      txType: 'expense_allocation',
+      categoryId: input.categoryId,
+    });
+  } else {
+    await verifyReferences(userId, {
+      txType: 'baki_give',
+      personId: input.personId,
+    });
+  }
+
+  const existingChildren = await Transaction.find({
+    userId,
+    parentTxId: parent._id,
+  });
+
+  const alreadyAllocatedAmount = roundTwo(
+    existingChildren.reduce((sum, child) => sum + child.amount, 0)
+  );
+  const remainingAmount = Math.max(
+    0,
+    roundTwo(parent.amount - alreadyAllocatedAmount)
+  );
+
+  if (remainingAmount <= 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'All value from this purchase has already been allocated'
+    );
+  }
+
+  const existingExtra = { ...(parent.paymentDetails?.extraMeta ?? {}) };
+  const storedQty =
+    typeof existingExtra.itemQty === 'number' && existingExtra.itemQty > 0
+      ? existingExtra.itemQty
+      : undefined;
+  const effectiveParentQty = input.totalItemQty ?? storedQty;
+  const effectiveUnit =
+    input.itemUnit?.trim() ||
+    (typeof existingExtra.itemUnit === 'string' && existingExtra.itemUnit
+      ? existingExtra.itemUnit
+      : 'pcs');
+  const effectiveItemName =
+    input.itemName?.trim() ||
+    (typeof existingExtra.itemName === 'string' && existingExtra.itemName
+      ? existingExtra.itemName
+      : parent.paymentDetails?.referenceNo);
+
+  const alreadyAllocatedQty = existingChildren.reduce((sum, child) => {
+    const qty = child.paymentDetails?.extraMeta?.quantity;
+    return sum + (typeof qty === 'number' && qty > 0 ? qty : 0);
+  }, 0);
+
+  if (
+    effectiveParentQty !== undefined &&
+    alreadyAllocatedQty > effectiveParentQty + 0.0001
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Total quantity cannot be less than already allocated quantity (${alreadyAllocatedQty} ${effectiveUnit})`
+    );
+  }
+
+  if (input.quantity !== undefined && effectiveParentQty !== undefined) {
+    const remainingQty = Math.max(
+      0,
+      roundTwo(effectiveParentQty - alreadyAllocatedQty)
+    );
+    if (input.quantity > remainingQty + 0.0001) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Only ${remainingQty} ${effectiveUnit} remaining to allocate`
+      );
+    }
+  }
+
+  let resolvedAmount: number;
+  if (input.amount !== undefined) {
+    resolvedAmount = roundTwo(input.amount);
+  } else if (input.quantity !== undefined && effectiveParentQty) {
+    if (
+      Math.abs(alreadyAllocatedQty + input.quantity - effectiveParentQty) <
+      0.0001
+    ) {
+      resolvedAmount = remainingAmount;
+    } else {
+      resolvedAmount = roundTwo(
+        (parent.amount / effectiveParentQty) * input.quantity
+      );
+    }
+  } else {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Set total item quantity or enter a money amount for this allocation'
+    );
+  }
+
+  if (
+    resolvedAmount > remainingAmount &&
+    resolvedAmount <= remainingAmount + 0.01
+  ) {
+    resolvedAmount = remainingAmount;
+  }
+
+  if (resolvedAmount <= 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Allocated amount must be greater than 0'
+    );
+  }
+
+  if (resolvedAmount > remainingAmount) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Allocation amount (${resolvedAmount}) exceeds remaining unallocated purchase (${remainingAmount})`
+    );
+  }
+
+  if (
+    input.totalItemQty !== undefined ||
+    input.itemUnit !== undefined ||
+    input.itemName !== undefined
+  ) {
+    const nextExtra = {
+      ...existingExtra,
+      ...(effectiveParentQty !== undefined
+        ? { itemQty: effectiveParentQty }
+        : {}),
+      ...(input.quantity !== undefined || effectiveParentQty !== undefined
+        ? { itemUnit: effectiveUnit }
+        : {}),
+      ...(effectiveItemName ? { itemName: effectiveItemName } : {}),
+    };
+    parent.paymentDetails = {
+      method: parent.paymentDetails?.method,
+      referenceNo: parent.paymentDetails?.referenceNo,
+      merchantOrBiller: parent.paymentDetails?.merchantOrBiller,
+      extraMeta: nextExtra,
+    };
+    await parent.save();
+  }
+
+  const unitPrice =
+    input.quantity && input.quantity > 0
+      ? roundTwo(resolvedAmount / input.quantity)
+      : effectiveParentQty
+        ? roundTwo(parent.amount / effectiveParentQty)
+        : undefined;
+
+  const autoNote = input.quantity
+    ? `${input.quantity} ${effectiveUnit}${effectiveItemName ? ` ${effectiveItemName}` : ''} ${
+        input.targetKind === 'person' ? 'lent' : 'allocated'
+      }`
+    : input.targetKind === 'person'
+      ? 'Shared item lent from purchase'
+      : 'Allocated from bulk purchase';
+
+  const resolvedNote = input.note?.trim() || autoNote;
+
+  const childMeta: Record<string, unknown> = {
+    parentAmount: parent.amount,
+    targetKind: input.targetKind,
+  };
+  if (input.quantity !== undefined) {
+    childMeta.quantity = input.quantity;
+    childMeta.itemUnit = effectiveUnit;
+  }
+  if (unitPrice !== undefined) {
+    childMeta.unitPrice = unitPrice;
+  }
+  if (effectiveItemName) {
+    childMeta.itemName = effectiveItemName;
+  }
+
+  const childDoc = await Transaction.create({
+    userId,
+    txType: input.targetKind === 'person' ? 'baki_give' : 'expense_allocation',
+    amount: resolvedAmount,
+    feeAmount: 0,
+    categoryId:
+      input.targetKind === 'category' ? input.categoryId : parent.categoryId,
+    personId: input.targetKind === 'person' ? input.personId : undefined,
+    parentTxId: parent._id,
+    note: resolvedNote,
+    txDate: input.txDate ?? new Date(),
+    paymentDetails: {
+      method: 'item_allocation',
+      extraMeta: childMeta,
+    },
+  });
+
+  const childEffects = computeTransactionEffects(childDoc);
+  await applyTransactionEffects(userId, childEffects, 1);
+
+  return getTransactionById(userId, parent._id.toString());
+};
+
 export const TransactionServices = {
   createTransaction,
   listTransactions,
   getTransactionById,
   updateTransaction,
   deleteTransaction,
+  allocateFromExpense,
 };

@@ -16,6 +16,7 @@ const EXPENSE_TX_TYPES: TransactionType[] = [
   'subscription',
   'fee',
   'split_bill',
+  'expense_allocation',
 ];
 
 const UTC_PLUS_6_MS = 6 * 60 * 60 * 1000;
@@ -110,22 +111,26 @@ const getAnalyticsSummary = async (
     }
   }
 
-  const splitParentIds = periodTransactions
-    .filter((tx) => tx.txType === 'split_bill')
+  const parentExpenseIds = periodTransactions
+    .filter(
+      (tx) =>
+        EXPENSE_TX_TYPES.includes(tx.txType) &&
+        tx.txType !== 'expense_allocation'
+    )
     .map((tx) => tx._id);
 
-  const splitChildrenMap = new Map<string, number>();
-  if (splitParentIds.length > 0) {
-    const splitChildren = await Transaction.find({
+  const allocationOffsetMap = new Map<string, number>();
+  if (parentExpenseIds.length > 0) {
+    const childAllocations = await Transaction.find({
       userId: userObjectId,
-      parentTxId: { $in: splitParentIds },
+      parentTxId: { $in: parentExpenseIds },
     });
-    for (const child of splitChildren) {
+    for (const child of childAllocations) {
       if (child.parentTxId) {
         const key = child.parentTxId.toString();
-        splitChildrenMap.set(
+        allocationOffsetMap.set(
           key,
-          (splitChildrenMap.get(key) ?? 0) + child.amount
+          (allocationOffsetMap.get(key) ?? 0) + child.amount
         );
       }
     }
@@ -213,13 +218,13 @@ const getAnalyticsSummary = async (
       monthlyIncome += netInflow;
       accumulateCategory(incomeCatMap, 'income', tx.categoryId, netInflow);
     } else if (EXPENSE_TX_TYPES.includes(tx.txType)) {
-      const splitOffset =
-        tx.txType === 'split_bill'
-          ? (splitChildrenMap.get(tx._id.toString()) ?? 0)
+      const allocationOffset =
+        tx.txType !== 'expense_allocation'
+          ? (allocationOffsetMap.get(tx._id.toString()) ?? 0)
           : 0;
       const effectiveAmount = Math.max(
         0,
-        tx.amount + (tx.feeAmount || 0) - splitOffset
+        tx.amount + (tx.feeAmount || 0) - allocationOffset
       );
       monthlyExpense += effectiveAmount;
       accumulateCategory(
