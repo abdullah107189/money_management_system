@@ -8,7 +8,7 @@ This monorepo is a full-stack Personal Accounting & Baki Management system with 
 - `/mobile` — React Native (Expo SDK 58) + Expo Router + TypeScript + `StyleSheet` mobile app targeting Android APK builds via EAS Build.
 
 ## How Agents Must Work in This Repo
-1. **Read the Docs First**: Before making structural changes, check `MASTER_PLAN.md`, `RULE.md`, `DESIGN.md`, and the Live Status Board below.
+1. **Read the Docs First**: Before making structural changes, check [AGENTS.md](file:///c:/Users/ASUS/Downloads/money%20mangement/AGENTS.md), [PRD.md](file:///c:/Users/ASUS/Downloads/money%20mangement/PRD.md), [ARCHITECTURE.md](file:///c:/Users/ASUS/Downloads/money%20mangement/ARCHITECTURE.md), [DATABASE.md](file:///c:/Users/ASUS/Downloads/money%20mangement/DATABASE.md), [API.md](file:///c:/Users/ASUS/Downloads/money%20mangement/API.md), `MASTER_PLAN.md`, `RULE.md`, `DESIGN.md`, `docs/`, and the Live Status Board below.
 2. **⚠️ MANDATORY DATABASE DELETION FIREWALL (NEVER DELETE DB DATA WITHOUT 3 SEPARATE SPECIAL CONFIRMATIONS)**:
    - If the user EVER asks to delete, drop, clear, wipe, or remove ANY user, collection, or records from MongoDB (including requests phrased casually like *"delete demo data"*):
      1. **NEVER delete on the 1st or 2nd turn.** You MUST stop and obtain **AT LEAST THREE (3) separate, explicit user confirmations across 3 consecutive turns** (`1/3`, `2/3`, `3/3`) before executing any `deleteOne`, `deleteMany`, `drop`, or destructive DB script.

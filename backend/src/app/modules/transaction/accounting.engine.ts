@@ -50,6 +50,11 @@ const isInflowTransaction = (
   return false;
 };
 
+const roundCurrency = (value: number): number => {
+  const rounded = Math.round(value * 100) / 100;
+  return Math.abs(rounded) < 0.005 ? 0 : rounded;
+};
+
 export const computeTransactionEffects = (
   tx: TransactionEffectInput
 ): ComputedEffects => {
@@ -57,8 +62,8 @@ export const computeTransactionEffects = (
   const toAccountId = tx.toAccountId ? tx.toAccountId.toString() : undefined;
   const personId = tx.personId ? tx.personId.toString() : undefined;
   const direction = getExtraDirection(tx.paymentDetails);
-  const amount = tx.amount;
-  const feeAmount = tx.feeAmount || 0;
+  const amount = roundCurrency(tx.amount);
+  const feeAmount = roundCurrency(tx.feeAmount || 0);
 
   let accountDelta = 0;
   let toAccountDelta = 0;
@@ -150,11 +155,11 @@ export const computeTransactionEffects = (
 
   return {
     accountId,
-    accountDelta,
+    accountDelta: roundCurrency(accountDelta),
     toAccountId,
-    toAccountDelta,
+    toAccountDelta: roundCurrency(toAccountDelta),
     personId,
-    personDelta,
+    personDelta: roundCurrency(personDelta),
   };
 };
 
@@ -206,7 +211,7 @@ export const assertProjectedWalletBalances = async (
       throw new AppError(httpStatus.NOT_FOUND, 'Account not found');
     }
     const delta = accountDeltas.get(id) ?? 0;
-    const projectedBalance = acc.balance + delta;
+    const projectedBalance = roundCurrency(acc.balance + delta);
     if (acc.type !== 'credit_card' && projectedBalance < 0) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
@@ -224,10 +229,11 @@ export const applyTransactionEffects = async (
   const operations: Promise<unknown>[] = [];
 
   if (effects.accountId && effects.accountDelta !== 0) {
+    const delta = roundCurrency(effects.accountDelta * multiplier);
     operations.push(
       Account.findOneAndUpdate(
         { _id: effects.accountId, userId },
-        { $inc: { balance: effects.accountDelta * multiplier } }
+        [{ $set: { balance: { $round: [{ $add: ['$balance', delta] }, 2] } } }]
       ).then((updated) => {
         if (!updated) {
           throw new AppError(
@@ -240,10 +246,11 @@ export const applyTransactionEffects = async (
   }
 
   if (effects.toAccountId && effects.toAccountDelta !== 0) {
+    const delta = roundCurrency(effects.toAccountDelta * multiplier);
     operations.push(
       Account.findOneAndUpdate(
         { _id: effects.toAccountId, userId },
-        { $inc: { balance: effects.toAccountDelta * multiplier } }
+        [{ $set: { balance: { $round: [{ $add: ['$balance', delta] }, 2] } } }]
       ).then((updated) => {
         if (!updated) {
           throw new AppError(
@@ -256,10 +263,11 @@ export const applyTransactionEffects = async (
   }
 
   if (effects.personId && effects.personDelta !== 0) {
+    const delta = roundCurrency(effects.personDelta * multiplier);
     operations.push(
       Person.findOneAndUpdate(
         { _id: effects.personId, userId },
-        { $inc: { netBalance: effects.personDelta * multiplier } }
+        [{ $set: { netBalance: { $round: [{ $add: ['$netBalance', delta] }, 2] } } }]
       ).then((updated) => {
         if (!updated) {
           throw new AppError(

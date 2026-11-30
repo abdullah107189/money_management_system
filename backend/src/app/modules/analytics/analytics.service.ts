@@ -120,7 +120,9 @@ const getAnalyticsSummary = async (
         .limit(5),
     ]);
 
-  const totalNetWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
+  const totalNetWorth = roundTwo(
+    accounts.reduce((sum, acc) => sum + acc.balance, 0)
+  );
 
   const positiveWalletTotal = accounts.reduce(
     (sum, acc) => sum + (acc.balance > 0 ? acc.balance : 0),
@@ -132,7 +134,7 @@ const getAnalyticsSummary = async (
     name: acc.name,
     type: acc.type,
     color: acc.color,
-    balance: acc.balance,
+    balance: roundTwo(acc.balance),
     percentage:
       positiveWalletTotal > 0 && acc.balance > 0
         ? roundOne((acc.balance / positiveWalletTotal) * 100)
@@ -142,12 +144,15 @@ const getAnalyticsSummary = async (
   let totalReceivables = 0;
   let totalPayables = 0;
   for (const person of people) {
-    if (person.netBalance > 0) {
-      totalReceivables += person.netBalance;
-    } else if (person.netBalance < 0) {
-      totalPayables += Math.abs(person.netBalance);
+    const cleanNet = roundTwo(person.netBalance);
+    if (cleanNet > 0) {
+      totalReceivables += cleanNet;
+    } else if (cleanNet < 0) {
+      totalPayables += Math.abs(cleanNet);
     }
   }
+  totalReceivables = roundTwo(totalReceivables);
+  totalPayables = roundTwo(totalPayables);
 
   const parentExpenseIds = periodTransactions
     .filter(
@@ -300,30 +305,40 @@ const getAnalyticsSummary = async (
     }
   }
 
-  const netSavings = monthlyIncome - monthlyExpense;
+  const roundedMonthlyIncome = roundTwo(monthlyIncome);
+  const roundedMonthlyExpense = roundTwo(monthlyExpense);
+  const netSavings = roundTwo(roundedMonthlyIncome - roundedMonthlyExpense);
   const expensePct =
-    monthlyIncome > 0
-      ? roundOne((monthlyExpense / monthlyIncome) * 100)
-      : monthlyExpense > 0
+    roundedMonthlyIncome > 0
+      ? roundOne((roundedMonthlyExpense / roundedMonthlyIncome) * 100)
+      : roundedMonthlyExpense > 0
         ? 100
         : 0;
   const savingsPct =
-    monthlyIncome > 0 ? roundOne((netSavings / monthlyIncome) * 100) : 0;
+    roundedMonthlyIncome > 0
+      ? roundOne((netSavings / roundedMonthlyIncome) * 100)
+      : 0;
 
   const expenseCategories = Array.from(expenseCatMap.values())
     .sort((a, b) => b.total - a.total)
     .map((item) => ({
       ...item,
+      total: roundTwo(item.total),
       percentage:
-        monthlyExpense > 0 ? roundOne((item.total / monthlyExpense) * 100) : 0,
+        roundedMonthlyExpense > 0
+          ? roundOne((item.total / roundedMonthlyExpense) * 100)
+          : 0,
     }));
 
   const incomeCategories = Array.from(incomeCatMap.values())
     .sort((a, b) => b.total - a.total)
     .map((item) => ({
       ...item,
+      total: roundTwo(item.total),
       percentage:
-        monthlyIncome > 0 ? roundOne((item.total / monthlyIncome) * 100) : 0,
+        roundedMonthlyIncome > 0
+          ? roundOne((item.total / roundedMonthlyIncome) * 100)
+          : 0,
     }));
 
   const categoryTotals = [...expenseCategories, ...incomeCategories].sort(
@@ -332,9 +347,11 @@ const getAnalyticsSummary = async (
 
   return {
     totalNetWorth,
-    netWorthIncludingDebts: totalNetWorth + totalReceivables - totalPayables,
-    monthlyIncome,
-    monthlyExpense,
+    netWorthIncludingDebts: roundTwo(
+      totalNetWorth + totalReceivables - totalPayables
+    ),
+    monthlyIncome: roundedMonthlyIncome,
+    monthlyExpense: roundedMonthlyExpense,
     netSavings,
     expensePct,
     savingsPct,
@@ -343,17 +360,17 @@ const getAnalyticsSummary = async (
     categoryTotals,
     walletDistribution,
     othersSummary: {
-      loanBakiGiven,
-      loanBakiTaken,
-      repaymentIn,
-      repaymentOut,
-      transfersTotal,
-      transferFees,
-      refundsTotal,
-      depositsPaid,
-      depositsReturned,
-      badDebtTotal,
-      debtOffsetTotal,
+      loanBakiGiven: roundTwo(loanBakiGiven),
+      loanBakiTaken: roundTwo(loanBakiTaken),
+      repaymentIn: roundTwo(repaymentIn),
+      repaymentOut: roundTwo(repaymentOut),
+      transfersTotal: roundTwo(transfersTotal),
+      transferFees: roundTwo(transferFees),
+      refundsTotal: roundTwo(refundsTotal),
+      depositsPaid: roundTwo(depositsPaid),
+      depositsReturned: roundTwo(depositsReturned),
+      badDebtTotal: roundTwo(badDebtTotal),
+      debtOffsetTotal: roundTwo(debtOffsetTotal),
       adjustmentsCount,
     },
     totalReceivables,

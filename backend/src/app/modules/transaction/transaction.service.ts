@@ -619,7 +619,7 @@ const listTransactions = async (
   const page = filter.page ?? 1;
   const skip = (page - 1) * limit;
 
-  const [transactions, total] = await Promise.all([
+  const [transactions, total, matchingForSummary] = await Promise.all([
     populateTransactionQuery(
       Transaction.find(query)
         .sort({ txDate: -1, createdAt: -1 })
@@ -627,13 +627,98 @@ const listTransactions = async (
         .limit(limit)
     ),
     Transaction.countDocuments(query),
+    Transaction.find(query).select(
+      '_id txType amount feeAmount accountId toAccountId personId paymentDetails'
+    ),
   ]);
+
+  const summaryExpenseTypes: TransactionType[] = [
+    'expense',
+    'recharge',
+    'subscription',
+    'fee',
+    'split_bill',
+    'expense_allocation',
+  ];
+
+  const parentIds = matchingForSummary
+    .filter(
+      (tx) =>
+        summaryExpenseTypes.includes(tx.txType) &&
+        tx.txType !== 'expense_allocation'
+    )
+    .map((tx) => tx._id);
+
+  const childOffsetMap = new Map<string, number>();
+  if (parentIds.length > 0) {
+    const children = await Transaction.find({
+      userId,
+      parentTxId: { $in: parentIds },
+    }).select('parentTxId amount');
+    for (const child of children) {
+      if (child.parentTxId) {
+        const key = child.parentTxId.toString();
+        childOffsetMap.set(key, (childOffsetMap.get(key) ?? 0) + child.amount);
+      }
+    }
+  }
+
+  let totalIncome = 0;
+  let totalExpense = 0;
+  let walletInflow = 0;
+  let walletOutflow = 0;
+
+  for (const tx of matchingForSummary) {
+    if (tx.txType === 'income') {
+      totalIncome += Math.max(0, tx.amount - (tx.feeAmount || 0));
+    } else if (summaryExpenseTypes.includes(tx.txType)) {
+      const offset =
+        tx.txType !== 'expense_allocation'
+          ? (childOffsetMap.get(tx._id.toString()) ?? 0)
+          : 0;
+      totalExpense += Math.max(0, tx.amount + (tx.feeAmount || 0) - offset);
+    }
+
+    const effects = computeTransactionEffects(tx);
+    if (filter.accountId) {
+      if (effects.accountId === filter.accountId) {
+        if (effects.accountDelta > 0) walletInflow += effects.accountDelta;
+        if (effects.accountDelta < 0) {
+          walletOutflow += Math.abs(effects.accountDelta);
+        }
+      }
+      if (effects.toAccountId === filter.accountId) {
+        if (effects.toAccountDelta > 0) {
+          walletInflow += effects.toAccountDelta;
+        }
+        if (effects.toAccountDelta < 0) {
+          walletOutflow += Math.abs(effects.toAccountDelta);
+        }
+      }
+    } else if (tx.txType === 'transfer') {
+      if ((tx.feeAmount || 0) > 0) {
+        walletOutflow += tx.feeAmount || 0;
+      }
+    } else if (effects.accountDelta > 0) {
+      walletInflow += effects.accountDelta;
+    } else if (effects.accountDelta < 0) {
+      walletOutflow += Math.abs(effects.accountDelta);
+    }
+  }
 
   return {
     transactions,
     total,
     page,
     limit,
+    summary: {
+      totalIncome: roundTwo(totalIncome),
+      totalExpense: roundTwo(totalExpense),
+      netBalance: roundTwo(totalIncome - totalExpense),
+      walletInflow: roundTwo(walletInflow),
+      walletOutflow: roundTwo(walletOutflow),
+      walletNet: roundTwo(walletInflow - walletOutflow),
+    },
   };
 };
 
