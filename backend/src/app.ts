@@ -1,28 +1,40 @@
+import cookieParser from 'cookie-parser';
 import cors from 'cors';
 import express, { NextFunction, Request, Response } from 'express';
-import { connectDB } from './config/db';
-import { env } from './config/env';
-import { errorHandler, notFoundHandler } from './middlewares/errorHandler';
-import apiV1Routes from './routes';
+import { connectDB } from './app/config/db';
+import { envVars } from './app/config/env';
+import { globalErrorHandler } from './app/middlewares/globalErrorHandler';
+import { notFound } from './app/middlewares/notFound';
+import router from './app/router';
 
 const app = express();
 
 const corsOptions: cors.CorsOptions = {
   origin:
-    env.corsOrigin === '*'
-      ? '*'
-      : env.corsOrigin.split(',').map((origin) => origin.trim()),
+    envVars.cors_origin === '*'
+      ? true
+      : envVars.cors_origin.split(',').map((origin) => origin.trim()),
+  credentials: true,
 };
 
 app.use(cors(corsOptions));
+app.use(cookieParser());
 app.use(express.json({ limit: '1mb' }));
 
 app.get('/', (_req, res) => {
-  res.status(200).json({ success: true, status: 'ok', baseUrl: env.baseUrl });
+  res.status(200).json({
+    success: true,
+    status: 'ok',
+    baseUrl: envVars.base_url,
+  });
 });
 
 app.get('/health', (_req, res) => {
-  res.status(200).json({ success: true, status: 'ok', baseUrl: env.baseUrl });
+  res.status(200).json({
+    success: true,
+    status: 'ok',
+    baseUrl: envVars.base_url,
+  });
 });
 
 const ensureDbConnected = async (
@@ -38,9 +50,9 @@ const ensureDbConnected = async (
   }
 };
 
-app.use('/api/v1', ensureDbConnected, apiV1Routes);
+app.use('/api/v1', ensureDbConnected, router);
 
-app.use(notFoundHandler);
-app.use(errorHandler);
+app.use(notFound);
+app.use(globalErrorHandler);
 
 export default app;
