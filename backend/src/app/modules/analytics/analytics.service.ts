@@ -1,5 +1,8 @@
+import httpStatus from 'http-status-codes';
 import mongoose from 'mongoose';
+import AppError from '../../errorHelpers/AppError';
 import Account from '../account/account.model';
+import Category from '../category/category.model';
 import Person from '../person/person.model';
 import { TransactionType } from '../transaction/transaction.interface';
 import Transaction from '../transaction/transaction.model';
@@ -22,6 +25,41 @@ const EXPENSE_TX_TYPES: TransactionType[] = [
 const UTC_PLUS_6_MS = 6 * 60 * 60 * 1000;
 
 const roundOne = (value: number): number => Math.round(value * 10) / 10;
+
+const roundTwo = (value: number): number => Math.round(value * 100) / 100;
+
+const shiftMonthStr = (monthStr: string, delta: number): string => {
+  const [yearPart, monthPart] = monthStr.split('-').map(Number);
+  const dt = new Date(Date.UTC(yearPart, monthPart - 1 + delta, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+};
+
+const getUtcPlus6MonthKey = (date: Date): string => {
+  const shifted = new Date(date.getTime() + UTC_PLUS_6_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+};
+
+const SHORT_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+const formatMonthShortLabel = (monthStr: string): string => {
+  const [, monthPart] = monthStr.split('-').map(Number);
+  return SHORT_MONTHS[(monthPart - 1) % 12] ?? monthStr;
+};
 
 const getCurrentMonthUtcPlus6 = (): string => {
   const shifted = new Date(Date.now() + UTC_PLUS_6_MS);
@@ -329,6 +367,155 @@ const getAnalyticsSummary = async (
   };
 };
 
+interface CategoryTrendQuery {
+  categoryId: string;
+  type?: 'expense' | 'income';
+  month?: string;
+  months?: number;
+}
+
+const getCategoryTrend = async (userId: string, query: CategoryTrendQuery) => {
+  const selectedMonth = query.month || getCurrentMonthUtcPlus6();
+  const monthCount = Math.min(12, Math.max(3, query.months ?? 6));
+  const resolvedType: 'expense' | 'income' =
+    query.type === 'income' ? 'income' : 'expense';
+  const userObjectId = new mongoose.Types.ObjectId(userId);
+
+  let categoryMeta = {
+    categoryId: query.categoryId,
+    name:
+      resolvedType === 'income' ? 'Other Income' : 'Uncategorized Expense',
+    type: resolvedType,
+    icon: 'tag',
+    color: '#64748B',
+  };
+
+  const isUncategorized =
+    query.categoryId === 'uncategorized_expense' ||
+    query.categoryId === 'uncategorized_income';
+
+  if (!isUncategorized) {
+    if (!mongoose.isValidObjectId(query.categoryId)) {
+      throw new AppError(httpStatus.BAD_REQUEST, 'Invalid category ID');
+    }
+    const categoryDoc = await Category.findOne({
+      _id: query.categoryId,
+      userId,
+    });
+    if (!categoryDoc) {
+      throw new AppError(httpStatus.NOT_FOUND, 'Category not found');
+    }
+    categoryMeta = {
+      categoryId: categoryDoc._id.toString(),
+      name: categoryDoc.name,
+      type: categoryDoc.type,
+      icon: categoryDoc.icon || 'tag',
+      color: categoryDoc.color || '#64748B',
+    };
+  }
+
+  const monthKeys: string[] = [];
+  for (let i = monthCount - 1; i >= 0; i -= 1) {
+    monthKeys.push(shiftMonthStr(selectedMonth, -i));
+  }
+
+  const startDate = getUtcPlus6MonthRange(monthKeys[0]).startDate;
+  const endDate = getUtcPlus6MonthRange(selectedMonth).endDate;
+
+  const txFilter: Record<string, unknown> = {
+    userId: userObjectId,
+    txDate: { $gte: startDate, $lte: endDate },
+    txType:
+      categoryMeta.type === 'income'
+        ? 'income'
+        : { $in: EXPENSE_TX_TYPES },
+  };
+
+  if (isUncategorized) {
+    txFilter.$or = [{ categoryId: { $exists: false } }, { categoryId: null }];
+  } else {
+    txFilter.categoryId = new mongoose.Types.ObjectId(query.categoryId);
+  }
+
+  const matchingTransactions = await Transaction.find(txFilter)
+    .populate('accountId', 'name type color currency')
+    .populate('toAccountId', 'name type color currency')
+    .populate('categoryId', 'name type icon color')
+    .populate('personId', 'name phone note netBalance')
+    .sort({ txDate: -1, createdAt: -1 });
+
+  const parentExpenseIds = matchingTransactions
+    .filter(
+      (tx) =>
+        EXPENSE_TX_TYPES.includes(tx.txType) &&
+        tx.txType !== 'expense_allocation'
+    )
+    .map((tx) => tx._id);
+
+  const allocationOffsetMap = new Map<string, number>();
+  if (parentExpenseIds.length > 0) {
+    const childAllocations = await Transaction.find({
+      userId: userObjectId,
+      parentTxId: { $in: parentExpenseIds },
+    });
+    for (const child of childAllocations) {
+      if (child.parentTxId) {
+        const key = child.parentTxId.toString();
+        allocationOffsetMap.set(
+          key,
+          (allocationOffsetMap.get(key) ?? 0) + child.amount
+        );
+      }
+    }
+  }
+
+  const monthTotalMap = new Map<string, number>();
+  for (const m of monthKeys) {
+    monthTotalMap.set(m, 0);
+  }
+
+  const selectedMonthTransactions = [];
+
+  for (const tx of matchingTransactions) {
+    const monthKey = getUtcPlus6MonthKey(tx.txDate);
+    if (!monthTotalMap.has(monthKey)) {
+      continue;
+    }
+    let effective = 0;
+    if (categoryMeta.type === 'income') {
+      effective = Math.max(0, tx.amount - (tx.feeAmount || 0));
+    } else {
+      const childOffset =
+        tx.txType !== 'expense_allocation'
+          ? (allocationOffsetMap.get(tx._id.toString()) ?? 0)
+          : 0;
+      effective = Math.max(0, tx.amount + (tx.feeAmount || 0) - childOffset);
+    }
+
+    monthTotalMap.set(
+      monthKey,
+      (monthTotalMap.get(monthKey) ?? 0) + effective
+    );
+
+    if (monthKey === selectedMonth) {
+      selectedMonthTransactions.push(tx);
+    }
+  }
+
+  return {
+    category: categoryMeta,
+    selectedMonth,
+    selectedMonthTotal: roundTwo(monthTotalMap.get(selectedMonth) ?? 0),
+    monthlySeries: monthKeys.map((month) => ({
+      month,
+      label: formatMonthShortLabel(month),
+      total: roundTwo(monthTotalMap.get(month) ?? 0),
+    })),
+    transactions: selectedMonthTransactions,
+  };
+};
+
 export const AnalyticsServices = {
   getAnalyticsSummary,
+  getCategoryTrend,
 };

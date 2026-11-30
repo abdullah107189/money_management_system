@@ -87,7 +87,7 @@ export const allocateFromExpenseSchema = z
       .optional(),
     itemUnit: z.string().trim().max(24).optional(),
     itemName: z.string().trim().max(80).optional(),
-    txDate: z.coerce.date().default(() => new Date()),
+    txDate: z.coerce.date().optional(),
     note: z.string().trim().max(500).optional(),
   })
   .refine(

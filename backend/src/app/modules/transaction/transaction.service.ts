@@ -937,31 +937,51 @@ const allocateFromExpense = async (
 ) => {
   const parent = await Transaction.findOne({ _id: parentTxId, userId });
   if (!parent) {
-    throw new AppError(httpStatus.NOT_FOUND, 'Parent transaction not found');
+    throw new AppError(httpStatus.NOT_FOUND, 'Transaction not found');
   }
 
   if (parent.parentTxId) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Cannot allocate from a child allocation entry'
+      'Cannot move from a linked child entry'
     );
   }
 
-  if (parent.txType !== 'expense' && parent.txType !== 'split_bill') {
+  const movableTypes: TransactionType[] = [
+    'expense',
+    'recharge',
+    'subscription',
+    'fee',
+    'split_bill',
+  ];
+  if (!movableTypes.includes(parent.txType)) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Only expense or split bill purchases can be allocated into shares'
+      'Only expense purchases can be moved or split into another category or loan'
+    );
+  }
+
+  if (!parent.accountId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Source wallet account is missing on this expense'
     );
   }
 
   if (input.targetKind === 'category') {
+    if (parent.categoryId && input.categoryId === parent.categoryId.toString()) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Choose a different category to move into'
+      );
+    }
     await verifyReferences(userId, {
-      txType: 'expense_allocation',
+      txType: 'expense',
       categoryId: input.categoryId,
     });
   } else {
     await verifyReferences(userId, {
-      txType: 'baki_give',
+      txType: 'lend',
       personId: input.personId,
     });
   }
@@ -971,18 +991,18 @@ const allocateFromExpense = async (
     parentTxId: parent._id,
   });
 
-  const alreadyAllocatedAmount = roundTwo(
+  const childrenAllocated = roundTwo(
     existingChildren.reduce((sum, child) => sum + child.amount, 0)
   );
-  const remainingAmount = Math.max(
+  const availableAmount = Math.max(
     0,
-    roundTwo(parent.amount - alreadyAllocatedAmount)
+    roundTwo(parent.amount - childrenAllocated)
   );
 
-  if (remainingAmount <= 0) {
+  if (availableAmount <= 0) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'All value from this purchase has already been allocated'
+      'No remaining amount left to move from this purchase'
     );
   }
 
@@ -1003,30 +1023,11 @@ const allocateFromExpense = async (
       ? existingExtra.itemName
       : parent.paymentDetails?.referenceNo);
 
-  const alreadyAllocatedQty = existingChildren.reduce((sum, child) => {
-    const qty = child.paymentDetails?.extraMeta?.quantity;
-    return sum + (typeof qty === 'number' && qty > 0 ? qty : 0);
-  }, 0);
-
-  if (
-    effectiveParentQty !== undefined &&
-    alreadyAllocatedQty > effectiveParentQty + 0.0001
-  ) {
-    throw new AppError(
-      httpStatus.BAD_REQUEST,
-      `Total quantity cannot be less than already allocated quantity (${alreadyAllocatedQty} ${effectiveUnit})`
-    );
-  }
-
   if (input.quantity !== undefined && effectiveParentQty !== undefined) {
-    const remainingQty = Math.max(
-      0,
-      roundTwo(effectiveParentQty - alreadyAllocatedQty)
-    );
-    if (input.quantity > remainingQty + 0.0001) {
+    if (input.quantity > effectiveParentQty + 0.0001) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        `Only ${remainingQty} ${effectiveUnit} remaining to allocate`
+        `Only ${effectiveParentQty} ${effectiveUnit} available to move`
       );
     }
   }
@@ -1035,11 +1036,8 @@ const allocateFromExpense = async (
   if (input.amount !== undefined) {
     resolvedAmount = roundTwo(input.amount);
   } else if (input.quantity !== undefined && effectiveParentQty) {
-    if (
-      Math.abs(alreadyAllocatedQty + input.quantity - effectiveParentQty) <
-      0.0001
-    ) {
-      resolvedAmount = remainingAmount;
+    if (Math.abs(input.quantity - effectiveParentQty) < 0.0001) {
+      resolvedAmount = availableAmount;
     } else {
       resolvedAmount = roundTwo(
         (parent.amount / effectiveParentQty) * input.quantity
@@ -1048,53 +1046,29 @@ const allocateFromExpense = async (
   } else {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Set total item quantity or enter a money amount for this allocation'
+      'Set total item quantity or enter a money amount to move'
     );
   }
 
   if (
-    resolvedAmount > remainingAmount &&
-    resolvedAmount <= remainingAmount + 0.01
+    resolvedAmount > availableAmount &&
+    resolvedAmount <= availableAmount + 0.01
   ) {
-    resolvedAmount = remainingAmount;
+    resolvedAmount = availableAmount;
   }
 
   if (resolvedAmount <= 0) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Allocated amount must be greater than 0'
+      'Move amount must be greater than 0'
     );
   }
 
-  if (resolvedAmount > remainingAmount) {
+  if (resolvedAmount > availableAmount) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      `Allocation amount (${resolvedAmount}) exceeds remaining unallocated purchase (${remainingAmount})`
+      `Move amount (${resolvedAmount}) exceeds available amount (${availableAmount})`
     );
-  }
-
-  if (
-    input.totalItemQty !== undefined ||
-    input.itemUnit !== undefined ||
-    input.itemName !== undefined
-  ) {
-    const nextExtra = {
-      ...existingExtra,
-      ...(effectiveParentQty !== undefined
-        ? { itemQty: effectiveParentQty }
-        : {}),
-      ...(input.quantity !== undefined || effectiveParentQty !== undefined
-        ? { itemUnit: effectiveUnit }
-        : {}),
-      ...(effectiveItemName ? { itemName: effectiveItemName } : {}),
-    };
-    parent.paymentDetails = {
-      method: parent.paymentDetails?.method,
-      referenceNo: parent.paymentDetails?.referenceNo,
-      merchantOrBiller: parent.paymentDetails?.merchantOrBiller,
-      extraMeta: nextExtra,
-    };
-    await parent.save();
   }
 
   const unitPrice =
@@ -1104,52 +1078,169 @@ const allocateFromExpense = async (
         ? roundTwo(parent.amount / effectiveParentQty)
         : undefined;
 
-  const autoNote = input.quantity
-    ? `${input.quantity} ${effectiveUnit}${effectiveItemName ? ` ${effectiveItemName}` : ''} ${
-        input.targetKind === 'person' ? 'lent' : 'allocated'
-      }`
-    : input.targetKind === 'person'
-      ? 'Shared item lent from purchase'
-      : 'Allocated from bulk purchase';
+  const isFullMove =
+    existingChildren.length === 0 &&
+    Math.abs(parent.amount - resolvedAmount) < 0.005;
 
-  const resolvedNote = input.note?.trim() || autoNote;
+  const nextRemainingQty =
+    effectiveParentQty !== undefined && input.quantity !== undefined
+      ? Math.max(0, roundTwo(effectiveParentQty - input.quantity))
+      : effectiveParentQty;
 
-  const childMeta: Record<string, unknown> = {
-    parentAmount: parent.amount,
-    targetKind: input.targetKind,
-  };
+  if (isFullMove && input.targetKind === 'category') {
+    const nextExtra: Record<string, unknown> = { ...existingExtra };
+    if (input.quantity !== undefined) {
+      nextExtra.itemQty = input.quantity;
+      nextExtra.itemUnit = effectiveUnit;
+    } else if (effectiveParentQty !== undefined) {
+      nextExtra.itemQty = effectiveParentQty;
+      nextExtra.itemUnit = effectiveUnit;
+    }
+    if (effectiveItemName) nextExtra.itemName = effectiveItemName;
+    if (unitPrice !== undefined) nextExtra.unitPrice = unitPrice;
+
+    parent.categoryId = input.categoryId
+      ? new mongoose.Types.ObjectId(input.categoryId)
+      : undefined;
+    if (input.txDate) {
+      parent.txDate = input.txDate;
+    }
+    if (input.note?.trim()) {
+      parent.note = input.note.trim();
+    }
+    if (Object.keys(nextExtra).length > 0 || parent.paymentDetails) {
+      parent.paymentDetails = {
+        method: parent.paymentDetails?.method,
+        referenceNo: parent.paymentDetails?.referenceNo,
+        merchantOrBiller: parent.paymentDetails?.merchantOrBiller,
+        extraMeta: Object.keys(nextExtra).length > 0 ? nextExtra : undefined,
+      };
+      parent.markModified('paymentDetails');
+    }
+    await parent.save();
+
+    const updatedParent = await populateTransactionQuery(
+      Transaction.findById(parent._id)
+    );
+    return {
+      remainingTransaction: null,
+      movedTransaction: updatedParent,
+    };
+  }
+
+  const movedExtra: Record<string, unknown> = {};
   if (input.quantity !== undefined) {
-    childMeta.quantity = input.quantity;
-    childMeta.itemUnit = effectiveUnit;
+    movedExtra.itemQty = input.quantity;
+    movedExtra.itemUnit = effectiveUnit;
   }
-  if (unitPrice !== undefined) {
-    childMeta.unitPrice = unitPrice;
-  }
-  if (effectiveItemName) {
-    childMeta.itemName = effectiveItemName;
+  if (effectiveItemName) movedExtra.itemName = effectiveItemName;
+  if (unitPrice !== undefined) movedExtra.unitPrice = unitPrice;
+
+  const autoNote = input.quantity
+    ? `${input.quantity} ${effectiveUnit}${effectiveItemName ? ` ${effectiveItemName}` : ''}`
+    : effectiveItemName || (input.targetKind === 'person' ? 'Lent share' : undefined);
+
+  const resolvedNote = input.note?.trim() || autoNote || parent.note;
+
+  if (isFullMove && input.targetKind === 'person') {
+    const oldEffects = computeTransactionEffects(parent);
+    const movedDoc = await Transaction.create({
+      userId,
+      txType: 'lend',
+      amount: resolvedAmount,
+      feeAmount: parent.feeAmount,
+      accountId: parent.accountId,
+      categoryId: parent.categoryId,
+      personId: input.personId,
+      note: resolvedNote,
+      txDate: input.txDate ?? parent.txDate,
+      paymentDetails:
+        Object.keys(movedExtra).length > 0 || parent.paymentDetails
+          ? {
+              method: parent.paymentDetails?.method,
+              referenceNo: parent.paymentDetails?.referenceNo,
+              merchantOrBiller: parent.paymentDetails?.merchantOrBiller,
+              extraMeta:
+                Object.keys(movedExtra).length > 0 ? movedExtra : undefined,
+            }
+          : undefined,
+    });
+
+    const newEffects = computeTransactionEffects(movedDoc);
+    await applyTransactionEffects(userId, oldEffects, -1);
+    await applyTransactionEffects(userId, newEffects, 1);
+    await Transaction.deleteOne({ _id: parent._id, userId });
+
+    const populatedMoved = await populateTransactionQuery(
+      Transaction.findById(movedDoc._id)
+    );
+    return {
+      remainingTransaction: null,
+      movedTransaction: populatedMoved,
+    };
   }
 
-  const childDoc = await Transaction.create({
+  const nextParentAmount = roundTwo(parent.amount - resolvedAmount);
+  const nextParentExtra: Record<string, unknown> = { ...existingExtra };
+  if (nextRemainingQty !== undefined && nextRemainingQty > 0) {
+    nextParentExtra.itemQty = nextRemainingQty;
+    nextParentExtra.itemUnit = effectiveUnit;
+  } else {
+    delete nextParentExtra.itemQty;
+  }
+  if (effectiveItemName) nextParentExtra.itemName = effectiveItemName;
+  if (unitPrice !== undefined) nextParentExtra.unitPrice = unitPrice;
+
+  parent.amount = nextParentAmount;
+  if (Object.keys(nextParentExtra).length > 0 || parent.paymentDetails) {
+    parent.paymentDetails = {
+      method: parent.paymentDetails?.method,
+      referenceNo: parent.paymentDetails?.referenceNo,
+      merchantOrBiller: parent.paymentDetails?.merchantOrBiller,
+      extraMeta:
+        Object.keys(nextParentExtra).length > 0 ? nextParentExtra : undefined,
+    };
+    parent.markModified('paymentDetails');
+  }
+  await parent.save();
+
+  const movedDoc = await Transaction.create({
     userId,
-    txType: input.targetKind === 'person' ? 'baki_give' : 'expense_allocation',
+    txType: input.targetKind === 'person' ? 'lend' : 'expense',
     amount: resolvedAmount,
     feeAmount: 0,
+    accountId: parent.accountId,
     categoryId:
       input.targetKind === 'category' ? input.categoryId : parent.categoryId,
     personId: input.targetKind === 'person' ? input.personId : undefined,
-    parentTxId: parent._id,
     note: resolvedNote,
-    txDate: input.txDate ?? new Date(),
-    paymentDetails: {
-      method: 'item_allocation',
-      extraMeta: childMeta,
-    },
+    txDate: input.txDate ?? parent.txDate,
+    paymentDetails:
+      Object.keys(movedExtra).length > 0 || parent.paymentDetails?.method
+        ? {
+            method: parent.paymentDetails?.method,
+            extraMeta:
+              Object.keys(movedExtra).length > 0 ? movedExtra : undefined,
+          }
+        : undefined,
   });
 
-  const childEffects = computeTransactionEffects(childDoc);
-  await applyTransactionEffects(userId, childEffects, 1);
+  if (input.targetKind === 'person' && input.personId) {
+    await Person.findOneAndUpdate(
+      { _id: input.personId, userId },
+      { $inc: { netBalance: resolvedAmount } }
+    );
+  }
 
-  return getTransactionById(userId, parent._id.toString());
+  const [populatedRemaining, populatedMoved] = await Promise.all([
+    populateTransactionQuery(Transaction.findById(parent._id)),
+    populateTransactionQuery(Transaction.findById(movedDoc._id)),
+  ]);
+
+  return {
+    remainingTransaction: populatedRemaining,
+    movedTransaction: populatedMoved,
+  };
 };
 
 export const TransactionServices = {

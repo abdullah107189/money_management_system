@@ -22,6 +22,26 @@ const getSummary = catchAsync(async (req: Request, res: Response) => {
   });
 });
 
+const getCategoryTrend = catchAsync(async (req: Request, res: Response) => {
+  const query = req.query as unknown as {
+    categoryId: string;
+    type?: 'expense' | 'income';
+    month?: string;
+    months?: number;
+  };
+  const trend = await AnalyticsServices.getCategoryTrend(
+    req.user.userId,
+    query
+  );
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: 'Category trend fetched successfully',
+    data: trend,
+  });
+});
+
 export const AnalyticsController = {
   getSummary,
+  getCategoryTrend,
 };
