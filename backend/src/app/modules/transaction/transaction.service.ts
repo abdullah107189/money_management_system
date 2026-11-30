@@ -5,7 +5,9 @@ import Account from '../account/account.model';
 import Category from '../category/category.model';
 import Person from '../person/person.model';
 import {
+  accumulateAccountDeltas,
   applyTransactionEffects,
+  assertProjectedWalletBalances,
   computeTransactionEffects,
   validateTransactionRequirements,
 } from './accounting.engine';
@@ -50,6 +52,7 @@ export interface UpdateTransactionInput {
   note?: string;
   txDate?: Date;
   paymentDetails?: IPaymentDetails;
+  splits?: SplitItemInput[];
   direction?: string;
 }
 
@@ -65,9 +68,21 @@ export interface ListTransactionsFilter {
   page?: number;
 }
 
+const EXPENSE_CATEGORY_TX_TYPES: TransactionType[] = [
+  'expense',
+  'recharge',
+  'subscription',
+  'fee',
+  'split_bill',
+  'refund',
+];
+
+const INCOME_CATEGORY_TX_TYPES: TransactionType[] = ['income'];
+
 const verifyReferences = async (
   userId: string,
   refs: {
+    txType: TransactionType;
     accountId?: string | null;
     toAccountId?: string | null;
     categoryId?: string | null;
@@ -79,6 +94,10 @@ const verifyReferences = async (
   const checks: Promise<void>[] = [];
 
   let accountBalance: number | undefined;
+  let accountCurrency: string | undefined;
+  let toAccountCurrency: string | undefined;
+  let personNetBalance: number | undefined;
+  let personName: string | undefined;
 
   if (refs.accountId) {
     checks.push(
@@ -87,6 +106,7 @@ const verifyReferences = async (
           throw new AppError(httpStatus.NOT_FOUND, 'Account not found');
         }
         accountBalance = doc.balance;
+        accountCurrency = doc.currency;
       })
     );
   }
@@ -100,6 +120,7 @@ const verifyReferences = async (
             'Destination account not found'
           );
         }
+        toAccountCurrency = doc.currency;
       })
     );
   }
@@ -110,11 +131,27 @@ const verifyReferences = async (
         if (!doc) {
           throw new AppError(httpStatus.NOT_FOUND, 'Category not found');
         }
+        if (
+          EXPENSE_CATEGORY_TX_TYPES.includes(refs.txType) &&
+          doc.type !== 'expense'
+        ) {
+          throw new AppError(
+            httpStatus.BAD_REQUEST,
+            `Category "${doc.name}" is an income category. Select an expense category instead.`
+          );
+        }
+        if (
+          INCOME_CATEGORY_TX_TYPES.includes(refs.txType) &&
+          doc.type !== 'income'
+        ) {
+          throw new AppError(
+            httpStatus.BAD_REQUEST,
+            `Category "${doc.name}" is an expense category. Select an income category instead.`
+          );
+        }
       })
     );
   }
-
-  let personNetBalance: number | undefined;
 
   if (refs.personId) {
     checks.push(
@@ -123,6 +160,7 @@ const verifyReferences = async (
           throw new AppError(httpStatus.NOT_FOUND, 'Person not found');
         }
         personNetBalance = doc.netBalance;
+        personName = doc.name;
       })
     );
   }
@@ -158,7 +196,20 @@ const verifyReferences = async (
   }
 
   await Promise.all(checks);
-  return { accountBalance, personNetBalance };
+
+  if (
+    refs.txType === 'transfer' &&
+    accountCurrency &&
+    toAccountCurrency &&
+    accountCurrency.toUpperCase() !== toAccountCurrency.toUpperCase()
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Cannot transfer between different currencies (${accountCurrency} to ${toAccountCurrency})`
+    );
+  }
+
+  return { accountBalance, personNetBalance, personName };
 };
 
 const normalizePaymentDetails = (
@@ -203,6 +254,138 @@ const normalizePaymentDetails = (
   };
 };
 
+const validateSplitItems = (
+  txType: TransactionType,
+  billAmount: number,
+  splits?: SplitItemInput[]
+): void => {
+  if (splits !== undefined && splits.length > 0 && txType !== 'split_bill') {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Split entries can only be provided for split_bill transactions'
+    );
+  }
+
+  if (txType !== 'split_bill') {
+    return;
+  }
+
+  if (!splits || splits.length === 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Split Bill requires at least one person share'
+    );
+  }
+
+  const seenPersonIds = new Set<string>();
+  let totalSplits = 0;
+
+  for (const item of splits) {
+    if (seenPersonIds.has(item.personId)) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        'Duplicate person found in Split Bill entries'
+      );
+    }
+    seenPersonIds.add(item.personId);
+    totalSplits += item.amount;
+  }
+
+  if (totalSplits > billAmount) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Total split shares cannot exceed the bill amount'
+    );
+  }
+};
+
+const validatePersonBalanceGuards = (params: {
+  txType: TransactionType;
+  amount: number;
+  personNetBalance?: number;
+  personName?: string;
+  direction?: string;
+}): void => {
+  const { txType, amount, personNetBalance, personName, direction } = params;
+  if (personNetBalance === undefined) {
+    return;
+  }
+  const label = personName || 'This contact';
+
+  if (txType === 'repayment_in') {
+    if (personNetBalance <= 0) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `${label} does not owe you anything to receive repayment for`
+      );
+    }
+    if (amount > personNetBalance) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Repayment amount (${amount}) exceeds receivable from ${label} (${personNetBalance})`
+      );
+    }
+  } else if (txType === 'repayment_out') {
+    if (personNetBalance >= 0) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `You do not owe anything to ${label}`
+      );
+    }
+    const payable = Math.abs(personNetBalance);
+    if (amount > payable) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Payment amount (${amount}) exceeds payable to ${label} (${payable})`
+      );
+    }
+  } else if (
+    txType === 'deposit' &&
+    (direction === 'return' || direction === 'in')
+  ) {
+    if (personNetBalance <= 0) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `${label} does not hold an outstanding receivable deposit`
+      );
+    }
+    if (amount > personNetBalance) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Deposit return (${amount}) exceeds receivable balance with ${label} (${personNetBalance})`
+      );
+    }
+  } else if (txType === 'bad_debt') {
+    if (direction === 'payable_writeoff') {
+      if (personNetBalance >= 0 || amount > Math.abs(personNetBalance)) {
+        throw new AppError(
+          httpStatus.BAD_REQUEST,
+          `Bad debt write-off exceeds payable balance with ${label}`
+        );
+      }
+    } else if (personNetBalance <= 0 || amount > personNetBalance) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Bad debt write-off (${amount}) exceeds receivable balance from ${label} (${Math.max(0, personNetBalance)})`
+      );
+    }
+  } else if (txType === 'debt_offset') {
+    if (direction === 'reduce_payable') {
+      if (personNetBalance >= 0 || amount > Math.abs(personNetBalance)) {
+        throw new AppError(
+          httpStatus.BAD_REQUEST,
+          `Offset amount exceeds payable balance with ${label}`
+        );
+      }
+    } else if (personNetBalance <= 0 || amount > personNetBalance) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Offset amount exceeds receivable balance with ${label}`
+      );
+    }
+  }
+};
+
 const populateTransactionQuery = <T>(
   query: mongoose.Query<T, ITransaction>
 ) =>
@@ -210,21 +393,23 @@ const populateTransactionQuery = <T>(
     .populate('accountId', 'name type color currency')
     .populate('toAccountId', 'name type color currency')
     .populate('categoryId', 'name type icon color')
-    .populate('personId', 'name phone netBalance');
+    .populate('personId', 'name phone note netBalance');
 
 const createTransaction = async (
   userId: string,
   input: CreateTransactionInput
 ) => {
   const splitPersonIds = input.splits?.map((s) => s.personId);
-  const { accountBalance, personNetBalance } = await verifyReferences(userId, {
-    accountId: input.accountId,
-    toAccountId: input.toAccountId,
-    categoryId: input.categoryId,
-    personId: input.personId,
-    parentTxId: input.parentTxId,
-    splitPersonIds,
-  });
+  const { accountBalance, personNetBalance, personName } =
+    await verifyReferences(userId, {
+      txType: input.txType,
+      accountId: input.accountId,
+      toAccountId: input.toAccountId,
+      categoryId: input.categoryId,
+      personId: input.personId,
+      parentTxId: input.parentTxId,
+      splitPersonIds,
+    });
 
   let resolvedAmount = input.amount;
   let resolvedDirection = input.direction;
@@ -236,7 +421,7 @@ const createTransaction = async (
     if (accountBalance === undefined) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        'accountId is required for balance_adjustment'
+        'Wallet account is required for balance adjustment'
       );
     }
     const delta = input.targetBalance - accountBalance;
@@ -263,21 +448,35 @@ const createTransaction = async (
     paymentDetails: normalizedPaymentDetails,
   });
 
-  if (input.splits && input.splits.length > 0) {
-    if (input.txType !== 'split_bill') {
-      throw new AppError(
-        httpStatus.BAD_REQUEST,
-        'splits can only be provided for split_bill transactions'
-      );
-    }
-    const totalSplits = input.splits.reduce((sum, item) => sum + item.amount, 0);
-    if (totalSplits > resolvedAmount) {
-      throw new AppError(
-        httpStatus.BAD_REQUEST,
-        'Total split shares cannot exceed the bill amount'
-      );
-    }
-  }
+  validateSplitItems(input.txType, resolvedAmount, input.splits);
+
+  const resolvedMetaDir =
+    typeof normalizedPaymentDetails?.extraMeta?.direction === 'string'
+      ? normalizedPaymentDetails.extraMeta.direction
+      : undefined;
+
+  validatePersonBalanceGuards({
+    txType: input.txType,
+    amount: resolvedAmount,
+    personNetBalance,
+    personName,
+    direction: resolvedMetaDir,
+  });
+
+  const parentEffects = computeTransactionEffects({
+    txType: input.txType,
+    amount: resolvedAmount,
+    feeAmount,
+    accountId: input.accountId,
+    toAccountId: input.toAccountId,
+    personId: input.personId,
+    paymentDetails: normalizedPaymentDetails,
+  });
+
+  const projectedDeltas = accumulateAccountDeltas([
+    { effects: parentEffects, multiplier: 1 },
+  ]);
+  await assertProjectedWalletBalances(userId, projectedDeltas);
 
   const txDoc = await Transaction.create({
     userId,
@@ -294,7 +493,6 @@ const createTransaction = async (
     paymentDetails: normalizedPaymentDetails,
   });
 
-  const parentEffects = computeTransactionEffects(txDoc);
   await applyTransactionEffects(userId, parentEffects, 1);
 
   if (input.txType === 'split_bill' && input.splits && input.splits.length > 0) {
@@ -448,6 +646,20 @@ const updateTransaction = async (
     throw new AppError(httpStatus.NOT_FOUND, 'Transaction not found');
   }
 
+  if (existing.parentTxId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Split bill child entries cannot be edited individually. Edit the parent split bill instead.'
+    );
+  }
+
+  if (input.txType !== undefined && input.txType !== existing.txType) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Transaction type cannot be changed. Delete this entry and create a new one instead.'
+    );
+  }
+
   const nextAccountId =
     input.accountId === null
       ? undefined
@@ -465,14 +677,17 @@ const updateTransaction = async (
       ? undefined
       : (input.personId ?? existing.personId?.toString());
 
-  const { personNetBalance } = await verifyReferences(userId, {
+  const splitPersonIds = input.splits?.map((s) => s.personId);
+  const { personNetBalance, personName } = await verifyReferences(userId, {
+    txType: existing.txType,
     accountId: nextAccountId,
     toAccountId: nextToAccountId,
     categoryId: nextCategoryId,
     personId: nextPersonId,
+    splitPersonIds,
   });
 
-  const nextTxType = input.txType ?? existing.txType;
+  const nextTxType = existing.txType;
   const nextAmount = input.amount ?? existing.amount;
   const nextFeeAmount = input.feeAmount ?? existing.feeAmount;
   const mergedPaymentDetails: IPaymentDetails | undefined = input.paymentDetails
@@ -508,11 +723,71 @@ const updateTransaction = async (
     paymentDetails: nextPaymentDetails,
   });
 
+  const existingChildren =
+    nextTxType === 'split_bill'
+      ? await Transaction.find({ userId, parentTxId: existing._id })
+      : [];
+
+  if (nextTxType === 'split_bill') {
+    const splitsToValidate: SplitItemInput[] =
+      input.splits !== undefined
+        ? input.splits
+        : existingChildren.map((child) => ({
+            personId: child.personId ? child.personId.toString() : '',
+            amount: child.amount,
+            note: child.note,
+          }));
+    validateSplitItems(nextTxType, nextAmount, splitsToValidate);
+  } else if (input.splits !== undefined && input.splits.length > 0) {
+    validateSplitItems(nextTxType, nextAmount, input.splits);
+  }
+
   const oldEffects = computeTransactionEffects(existing);
+  const newEffects = computeTransactionEffects({
+    txType: nextTxType,
+    amount: nextAmount,
+    feeAmount: nextFeeAmount,
+    accountId: nextAccountId,
+    toAccountId: nextToAccountId,
+    personId: nextPersonId,
+    paymentDetails: nextPaymentDetails,
+  });
+
+  const projectedBalanceBase =
+    personNetBalance !== undefined &&
+    existing.personId &&
+    nextPersonId === existing.personId.toString()
+      ? personNetBalance - oldEffects.personDelta
+      : personNetBalance;
+
+  const resolvedMetaDir =
+    typeof nextPaymentDetails?.extraMeta?.direction === 'string'
+      ? nextPaymentDetails.extraMeta.direction
+      : undefined;
+
+  validatePersonBalanceGuards({
+    txType: nextTxType,
+    amount: nextAmount,
+    personNetBalance: projectedBalanceBase,
+    personName,
+    direction: resolvedMetaDir,
+  });
+
+  const childRollbackPairs = existingChildren.map((child) => ({
+    effects: computeTransactionEffects(child),
+    multiplier: -1 as const,
+  }));
+
+  const projectedWalletDeltas = accumulateAccountDeltas([
+    { effects: oldEffects, multiplier: -1 },
+    ...childRollbackPairs,
+    { effects: newEffects, multiplier: 1 },
+  ]);
+  await assertProjectedWalletBalances(userId, projectedWalletDeltas);
+
   await applyTransactionEffects(userId, oldEffects, -1);
 
   try {
-    existing.txType = nextTxType;
     existing.amount = nextAmount;
     existing.feeAmount = nextFeeAmount;
     existing.accountId = nextAccountId
@@ -536,9 +811,36 @@ const updateTransaction = async (
     existing.paymentDetails = nextPaymentDetails;
 
     await existing.save();
-
-    const newEffects = computeTransactionEffects(existing);
     await applyTransactionEffects(userId, newEffects, 1);
+
+    if (nextTxType === 'split_bill' && input.splits !== undefined) {
+      for (const child of existingChildren) {
+        const childEffects = computeTransactionEffects(child);
+        await applyTransactionEffects(userId, childEffects, -1);
+        await Transaction.deleteOne({ _id: child._id, userId });
+      }
+      for (const split of input.splits) {
+        const childDoc = await Transaction.create({
+          userId,
+          txType: 'baki_give',
+          amount: split.amount,
+          feeAmount: 0,
+          personId: split.personId,
+          parentTxId: existing._id,
+          categoryId: existing.categoryId,
+          note: split.note ?? existing.note ?? 'Split bill share',
+          txDate: existing.txDate,
+          paymentDetails: {
+            method: 'split_bill',
+            extraMeta: {
+              parentAmount: existing.amount,
+            },
+          },
+        });
+        const childEffects = computeTransactionEffects(childDoc);
+        await applyTransactionEffects(userId, childEffects, 1);
+      }
+    }
   } catch (error) {
     await applyTransactionEffects(userId, oldEffects, 1);
     throw error;
@@ -553,10 +855,29 @@ const deleteTransaction = async (userId: string, txId: string) => {
     throw new AppError(httpStatus.NOT_FOUND, 'Transaction not found');
   }
 
+  if (existing.parentTxId) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Split bill child entries cannot be deleted individually. Delete the parent split bill instead.'
+    );
+  }
+
   const children = await Transaction.find({
     userId,
     parentTxId: existing._id,
   });
+
+  const parentEffects = computeTransactionEffects(existing);
+  const childEffectsList = children.map((child) => ({
+    effects: computeTransactionEffects(child),
+    multiplier: -1 as const,
+  }));
+
+  const projectedWalletDeltas = accumulateAccountDeltas([
+    { effects: parentEffects, multiplier: -1 },
+    ...childEffectsList,
+  ]);
+  await assertProjectedWalletBalances(userId, projectedWalletDeltas);
 
   for (const child of children) {
     const childEffects = computeTransactionEffects(child);
@@ -564,8 +885,7 @@ const deleteTransaction = async (userId: string, txId: string) => {
     await Transaction.deleteOne({ _id: child._id, userId });
   }
 
-  const effects = computeTransactionEffects(existing);
-  await applyTransactionEffects(userId, effects, -1);
+  await applyTransactionEffects(userId, parentEffects, -1);
   await Transaction.deleteOne({ _id: existing._id, userId });
 };
 

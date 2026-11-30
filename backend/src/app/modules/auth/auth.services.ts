@@ -137,6 +137,7 @@ const registerUser = async (input: RegisterInput) => {
     name: input.name,
     email: input.email,
     password: hashedPassword,
+    passwordHash: hashedPassword,
     role: ROLE.user,
     isBlocked: false,
     tokenVersion: 0,
@@ -215,8 +216,9 @@ const changePassword = async (
     );
   }
 
-  user.password = await hashPassword(input.newPassword);
-  user.passwordHash = undefined;
+  const newHash = await hashPassword(input.newPassword);
+  user.password = newHash;
+  user.passwordHash = newHash;
   user.tokenVersion = (user.tokenVersion ?? 0) + 1;
   await user.save();
 

@@ -32,16 +32,90 @@ interface DebtOffsetInput {
   txDate?: Date;
 }
 
+const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const ensureUniquePersonProfile = async (
+  userId: string,
+  profile: { name: string; phone?: string; note?: string },
+  excludeId?: string
+): Promise<void> => {
+  const trimmedName = profile.name.trim();
+  const trimmedPhone = profile.phone?.trim() || undefined;
+  const trimmedNote = profile.note?.trim() || undefined;
+
+  if (trimmedPhone) {
+    const phoneQuery: Record<string, unknown> = {
+      userId,
+      phone: trimmedPhone,
+    };
+    if (excludeId) {
+      phoneQuery._id = { $ne: excludeId };
+    }
+    const existingPhone = await Person.findOne(phoneQuery);
+    if (existingPhone) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `Phone number ${trimmedPhone} is already assigned to ${existingPhone.name}`
+      );
+    }
+  }
+
+  const sameNameQuery: Record<string, unknown> = {
+    userId,
+    name: new RegExp(`^${escapeRegex(trimmedName)}$`, 'i'),
+  };
+  if (excludeId) {
+    sameNameQuery._id = { $ne: excludeId };
+  }
+  const sameNamePeople = await Person.find(sameNameQuery);
+  if (sameNamePeople.length === 0) {
+    return;
+  }
+
+  for (const existing of sameNamePeople) {
+    const existingPhone = existing.phone?.trim() || undefined;
+    const existingNote = existing.note?.trim() || undefined;
+
+    if (!trimmedPhone && !trimmedNote) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `${existing.name} already exists. Add a unique phone number or note to tell them apart.`
+      );
+    }
+
+    if (
+      (trimmedPhone || '') === (existingPhone || '') &&
+      (trimmedNote || '') === (existingNote || '')
+    ) {
+      throw new AppError(
+        httpStatus.CONFLICT,
+        `A contact named ${existing.name} with the same phone/note already exists.`
+      );
+    }
+  }
+};
+
 const listPeople = async (userId: string) => {
   return Person.find({ userId }).sort({ name: 1 });
 };
 
 const createPerson = async (userId: string, input: CreatePersonInput) => {
+  const cleanName = input.name.trim();
+  const cleanPhone = input.phone?.trim() || undefined;
+  const cleanNote = input.note?.trim() || undefined;
+
+  await ensureUniquePersonProfile(userId, {
+    name: cleanName,
+    phone: cleanPhone,
+    note: cleanNote,
+  });
+
   return Person.create({
     userId,
-    name: input.name,
-    phone: input.phone,
-    note: input.note,
+    name: cleanName,
+    phone: cleanPhone,
+    note: cleanNote,
     netBalance: 0,
   });
 };
@@ -51,9 +125,32 @@ const updatePerson = async (
   personId: string,
   input: UpdatePersonInput
 ) => {
+  const existing = await Person.findOne({ _id: personId, userId });
+  if (!existing) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Person not found');
+  }
+
+  const nextName = input.name !== undefined ? input.name.trim() : existing.name;
+  const nextPhone =
+    input.phone !== undefined ? input.phone.trim() || undefined : existing.phone;
+  const nextNote =
+    input.note !== undefined ? input.note.trim() || undefined : existing.note;
+
+  await ensureUniquePersonProfile(
+    userId,
+    { name: nextName, phone: nextPhone, note: nextNote },
+    personId
+  );
+
   const person = await Person.findOneAndUpdate(
     { _id: personId, userId },
-    { $set: input },
+    {
+      $set: {
+        name: nextName,
+        phone: nextPhone,
+        note: nextNote,
+      },
+    },
     { new: true, runValidators: true }
   );
   if (!person) {

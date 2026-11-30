@@ -5,6 +5,7 @@ import { TransactionType } from '../transaction/transaction.interface';
 import Transaction from '../transaction/transaction.model';
 
 interface AnalyticsSummaryQuery {
+  month?: string;
   startDate?: Date;
   endDate?: Date;
 }
@@ -17,29 +18,55 @@ const EXPENSE_TX_TYPES: TransactionType[] = [
   'split_bill',
 ];
 
-const getDefaultMonthRange = (): { startDate: Date; endDate: Date } => {
-  const now = new Date();
-  const startDate = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0)
-  );
-  const endDate = new Date(
-    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999)
-  );
-  return { startDate, endDate };
+const UTC_PLUS_6_MS = 6 * 60 * 60 * 1000;
+
+const roundOne = (value: number): number => Math.round(value * 10) / 10;
+
+const getCurrentMonthUtcPlus6 = (): string => {
+  const shifted = new Date(Date.now() + UTC_PLUS_6_MS);
+  const year = shifted.getUTCFullYear();
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
 };
+
+const getUtcPlus6MonthRange = (
+  monthStr?: string
+): { month: string; startDate: Date; endDate: Date } => {
+  const resolvedMonth = monthStr || getCurrentMonthUtcPlus6();
+  const [yearPart, monthPart] = resolvedMonth.split('-').map(Number);
+  const startUtcMs =
+    Date.UTC(yearPart, monthPart - 1, 1, 0, 0, 0, 0) - UTC_PLUS_6_MS;
+  const endUtcMs =
+    Date.UTC(yearPart, monthPart, 1, 0, 0, 0, 0) - UTC_PLUS_6_MS - 1;
+  return {
+    month: resolvedMonth,
+    startDate: new Date(startUtcMs),
+    endDate: new Date(endUtcMs),
+  };
+};
+
+interface CategoryAccumulator {
+  categoryId: string;
+  name: string;
+  type: 'expense' | 'income';
+  icon: string;
+  color: string;
+  total: number;
+  count: number;
+}
 
 const getAnalyticsSummary = async (
   userId: string,
   query: AnalyticsSummaryQuery = {}
 ) => {
-  const defaults = getDefaultMonthRange();
-  const startDate = query.startDate ?? defaults.startDate;
-  const endDate = query.endDate ?? defaults.endDate;
+  const monthRange = getUtcPlus6MonthRange(query.month);
+  const startDate = query.startDate ?? monthRange.startDate;
+  const endDate = query.endDate ?? monthRange.endDate;
   const userObjectId = new mongoose.Types.ObjectId(userId);
 
   const [accounts, people, periodTransactions, recentTransactions] =
     await Promise.all([
-      Account.find({ userId, isArchived: false }),
+      Account.find({ userId, isArchived: false }).sort({ createdAt: 1 }),
       Person.find({ userId }),
       Transaction.find({
         userId: userObjectId,
@@ -49,12 +76,29 @@ const getAnalyticsSummary = async (
         .populate('accountId', 'name type color currency')
         .populate('toAccountId', 'name type color currency')
         .populate('categoryId', 'name type icon color')
-        .populate('personId', 'name phone netBalance')
+        .populate('personId', 'name phone note netBalance')
         .sort({ txDate: -1, createdAt: -1 })
         .limit(5),
     ]);
 
   const totalNetWorth = accounts.reduce((sum, acc) => sum + acc.balance, 0);
+
+  const positiveWalletTotal = accounts.reduce(
+    (sum, acc) => sum + (acc.balance > 0 ? acc.balance : 0),
+    0
+  );
+
+  const walletDistribution = accounts.map((acc) => ({
+    accountId: acc._id.toString(),
+    name: acc.name,
+    type: acc.type,
+    color: acc.color,
+    balance: acc.balance,
+    percentage:
+      positiveWalletTotal > 0 && acc.balance > 0
+        ? roundOne((acc.balance / positiveWalletTotal) * 100)
+        : 0,
+  }));
 
   let totalReceivables = 0;
   let totalPayables = 0;
@@ -90,22 +134,84 @@ const getAnalyticsSummary = async (
   let monthlyIncome = 0;
   let monthlyExpense = 0;
 
-  const categoryTotalsMap = new Map<
-    string,
-    {
-      categoryId: string;
-      name: string;
-      type: string;
-      icon: string;
-      color: string;
-      total: number;
-      count: number;
+  let loanBakiGiven = 0;
+  let loanBakiTaken = 0;
+  let repaymentIn = 0;
+  let repaymentOut = 0;
+  let transfersTotal = 0;
+  let transferFees = 0;
+  let refundsTotal = 0;
+  let depositsPaid = 0;
+  let depositsReturned = 0;
+  let badDebtTotal = 0;
+  let debtOffsetTotal = 0;
+  let adjustmentsCount = 0;
+
+  const expenseCatMap = new Map<string, CategoryAccumulator>();
+  const incomeCatMap = new Map<string, CategoryAccumulator>();
+
+  const accumulateCategory = (
+    targetMap: Map<string, CategoryAccumulator>,
+    type: 'expense' | 'income',
+    rawCategory: unknown,
+    value: number
+  ) => {
+    if (value <= 0) {
+      return;
     }
-  >();
+    if (
+      rawCategory &&
+      typeof rawCategory === 'object' &&
+      'name' in rawCategory
+    ) {
+      const cat = rawCategory as {
+        _id: mongoose.Types.ObjectId;
+        name: string;
+        icon?: string;
+        color?: string;
+      };
+      const key = cat._id.toString();
+      const existing = targetMap.get(key);
+      if (existing) {
+        existing.total += value;
+        existing.count += 1;
+      } else {
+        targetMap.set(key, {
+          categoryId: key,
+          name: cat.name,
+          type,
+          icon: cat.icon || 'tag',
+          color: cat.color || '#64748B',
+          total: value,
+          count: 1,
+        });
+      }
+      return;
+    }
+
+    const fallbackKey = `uncategorized_${type}`;
+    const existing = targetMap.get(fallbackKey);
+    if (existing) {
+      existing.total += value;
+      existing.count += 1;
+    } else {
+      targetMap.set(fallbackKey, {
+        categoryId: fallbackKey,
+        name: type === 'expense' ? 'Uncategorized Expense' : 'Other Income',
+        type,
+        icon: 'tag',
+        color: '#64748B',
+        total: value,
+        count: 1,
+      });
+    }
+  };
 
   for (const tx of periodTransactions) {
     if (tx.txType === 'income') {
-      monthlyIncome += tx.amount;
+      const netInflow = Math.max(0, tx.amount - (tx.feeAmount || 0));
+      monthlyIncome += netInflow;
+      accumulateCategory(incomeCatMap, 'income', tx.categoryId, netInflow);
     } else if (EXPENSE_TX_TYPES.includes(tx.txType)) {
       const splitOffset =
         tx.txType === 'split_bill'
@@ -113,74 +219,71 @@ const getAnalyticsSummary = async (
           : 0;
       const effectiveAmount = Math.max(
         0,
-        tx.amount + tx.feeAmount - splitOffset
+        tx.amount + (tx.feeAmount || 0) - splitOffset
       );
       monthlyExpense += effectiveAmount;
-
-      if (
-        tx.categoryId &&
-        typeof tx.categoryId === 'object' &&
-        'name' in tx.categoryId
-      ) {
-        const cat = tx.categoryId as unknown as {
-          _id: mongoose.Types.ObjectId;
-          name: string;
-          type: string;
-          icon: string;
-          color: string;
-        };
-        const key = cat._id.toString();
-        const existing = categoryTotalsMap.get(key);
-        if (existing) {
-          existing.total += effectiveAmount;
-          existing.count += 1;
-        } else {
-          categoryTotalsMap.set(key, {
-            categoryId: key,
-            name: cat.name,
-            type: cat.type,
-            icon: cat.icon,
-            color: cat.color,
-            total: effectiveAmount,
-            count: 1,
-          });
-        }
-      }
-    }
-
-    if (
-      tx.txType === 'income' &&
-      tx.categoryId &&
-      typeof tx.categoryId === 'object' &&
-      'name' in tx.categoryId
-    ) {
-      const cat = tx.categoryId as unknown as {
-        _id: mongoose.Types.ObjectId;
-        name: string;
-        type: string;
-        icon: string;
-        color: string;
-      };
-      const key = cat._id.toString();
-      const existing = categoryTotalsMap.get(key);
-      if (existing) {
-        existing.total += tx.amount;
-        existing.count += 1;
+      accumulateCategory(
+        expenseCatMap,
+        'expense',
+        tx.categoryId,
+        effectiveAmount
+      );
+    } else if (tx.txType === 'baki_give' || tx.txType === 'lend') {
+      loanBakiGiven += tx.amount;
+    } else if (tx.txType === 'baki_take' || tx.txType === 'borrow') {
+      loanBakiTaken += tx.amount;
+    } else if (tx.txType === 'repayment_in') {
+      repaymentIn += tx.amount;
+    } else if (tx.txType === 'repayment_out') {
+      repaymentOut += tx.amount;
+    } else if (tx.txType === 'transfer') {
+      transfersTotal += tx.amount;
+      transferFees += tx.feeAmount || 0;
+    } else if (tx.txType === 'refund') {
+      refundsTotal += Math.max(0, tx.amount - (tx.feeAmount || 0));
+    } else if (tx.txType === 'deposit') {
+      const direction = tx.paymentDetails?.extraMeta?.direction;
+      if (direction === 'return' || direction === 'in') {
+        depositsReturned += tx.amount;
       } else {
-        categoryTotalsMap.set(key, {
-          categoryId: key,
-          name: cat.name,
-          type: cat.type,
-          icon: cat.icon,
-          color: cat.color,
-          total: tx.amount,
-          count: 1,
-        });
+        depositsPaid += tx.amount;
       }
+    } else if (tx.txType === 'bad_debt') {
+      badDebtTotal += tx.amount;
+    } else if (tx.txType === 'debt_offset') {
+      debtOffsetTotal += tx.amount;
+    } else if (tx.txType === 'balance_adjustment') {
+      adjustmentsCount += 1;
     }
   }
 
-  const categoryTotals = Array.from(categoryTotalsMap.values()).sort(
+  const netSavings = monthlyIncome - monthlyExpense;
+  const expensePct =
+    monthlyIncome > 0
+      ? roundOne((monthlyExpense / monthlyIncome) * 100)
+      : monthlyExpense > 0
+        ? 100
+        : 0;
+  const savingsPct =
+    monthlyIncome > 0 ? roundOne((netSavings / monthlyIncome) * 100) : 0;
+
+  const expenseCategories = Array.from(expenseCatMap.values())
+    .sort((a, b) => b.total - a.total)
+    .map((item) => ({
+      ...item,
+      percentage:
+        monthlyExpense > 0 ? roundOne((item.total / monthlyExpense) * 100) : 0,
+    }));
+
+  const incomeCategories = Array.from(incomeCatMap.values())
+    .sort((a, b) => b.total - a.total)
+    .map((item) => ({
+      ...item,
+      percentage:
+        monthlyIncome > 0 ? roundOne((item.total / monthlyIncome) * 100) : 0,
+    }));
+
+  const categoryTotals = [...expenseCategories, ...incomeCategories].sort(
     (a, b) => b.total - a.total
   );
 
@@ -189,11 +292,32 @@ const getAnalyticsSummary = async (
     netWorthIncludingDebts: totalNetWorth + totalReceivables - totalPayables,
     monthlyIncome,
     monthlyExpense,
+    netSavings,
+    expensePct,
+    savingsPct,
+    expenseCategories,
+    incomeCategories,
     categoryTotals,
+    walletDistribution,
+    othersSummary: {
+      loanBakiGiven,
+      loanBakiTaken,
+      repaymentIn,
+      repaymentOut,
+      transfersTotal,
+      transferFees,
+      refundsTotal,
+      depositsPaid,
+      depositsReturned,
+      badDebtTotal,
+      debtOffsetTotal,
+      adjustmentsCount,
+    },
     totalReceivables,
     totalPayables,
     recentTransactions,
     period: {
+      month: monthRange.month,
       startDate,
       endDate,
     },

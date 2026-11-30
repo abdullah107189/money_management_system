@@ -27,6 +27,30 @@ interface AdjustBalanceInput {
   txDate?: Date;
 }
 
+const escapeRegex = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const ensureUniqueAccountName = async (
+  userId: string,
+  name: string,
+  excludeId?: string
+): Promise<void> => {
+  const query: Record<string, unknown> = {
+    userId,
+    name: new RegExp(`^${escapeRegex(name.trim())}$`, 'i'),
+  };
+  if (excludeId) {
+    query._id = { $ne: excludeId };
+  }
+  const existing = await Account.findOne(query);
+  if (existing) {
+    throw new AppError(
+      httpStatus.CONFLICT,
+      'An account with this name already exists'
+    );
+  }
+};
+
 const listAccounts = async (userId: string, includeArchived = false) => {
   const filter: Record<string, unknown> = { userId };
   if (!includeArchived) {
@@ -44,12 +68,20 @@ const getAccountById = async (userId: string, accountId: string) => {
 };
 
 const createAccount = async (userId: string, input: CreateAccountInput) => {
+  if (input.type !== 'credit_card' && input.balance < 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Opening balance cannot be negative for ${input.name}`
+    );
+  }
+  await ensureUniqueAccountName(userId, input.name);
+
   return Account.create({
     userId,
-    name: input.name,
+    name: input.name.trim(),
     type: input.type,
     balance: input.balance,
-    currency: input.currency,
+    currency: (input.currency || 'BDT').trim().toUpperCase(),
     color: input.color,
     isArchived: false,
   });
@@ -60,9 +92,34 @@ const updateAccount = async (
   accountId: string,
   input: UpdateAccountInput
 ) => {
+  const existing = await Account.findOne({ _id: accountId, userId });
+  if (!existing) {
+    throw new AppError(httpStatus.NOT_FOUND, 'Account not found');
+  }
+
+  if (input.name !== undefined) {
+    await ensureUniqueAccountName(userId, input.name, accountId);
+  }
+
+  const nextType = input.type ?? existing.type;
+  if (nextType !== 'credit_card' && existing.balance < 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Insufficient balance in ${existing.name} for non-credit account type`
+    );
+  }
+
+  const updateData: UpdateAccountInput = { ...input };
+  if (updateData.name !== undefined) {
+    updateData.name = updateData.name.trim();
+  }
+  if (updateData.currency !== undefined) {
+    updateData.currency = updateData.currency.trim().toUpperCase();
+  }
+
   const account = await Account.findOneAndUpdate(
     { _id: accountId, userId },
-    { $set: input },
+    { $set: updateData },
     { new: true, runValidators: true }
   );
   if (!account) {
@@ -101,7 +158,7 @@ const deleteAccount = async (userId: string, accountId: string) => {
   if (txCount > 0) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      'Cannot delete account with existing transactions; archive it instead'
+      'Cannot delete an account that already has transactions'
     );
   }
 
@@ -122,6 +179,13 @@ const adjustAccountBalance = async (
     input.newBalance !== undefined
       ? input.newBalance - account.balance
       : (input.delta ?? 0);
+
+  if (account.type !== 'credit_card' && account.balance + computedDelta < 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      `Insufficient balance in ${account.name}`
+    );
+  }
 
   const direction = computedDelta < 0 ? 'decrease' : 'increase';
   const amount = Math.abs(computedDelta);

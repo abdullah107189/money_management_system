@@ -78,6 +78,6 @@ This monorepo is a full-stack Personal Accounting & Baki Management system with 
 
 ### Execution Phases (Tracked in `MASTER_PLAN.md`)
 - [x] Save all confirmed rules into `MASTER_PLAN.md` as Phases 5, 6, 7
-- [ ] **Phase 5 (`/backend`)**: Strict accounting rules, unique profiles, split-bill edit/lock, remove recurring MVP flows, monthly analytics + `%` API
-- [ ] **Phase 6 (`/frontend`)**: Monthly SVG charts & `%` breakdowns, 4-mode Baki UX, split-bill edit & child lock, clean Manage screen without Archive/Recurring
-- [ ] **Phase 7 (`/mobile`)**: Sync all Phase 5 & 6 features/charts (`react-native-svg`) into `/mobile` & Play Store AAB/APK readiness
+- [x] **Phase 5 (`/backend`)**: Strict accounting rules, unique profiles, split-bill edit/lock, cross-currency & fee guards, monthly `UTC+6` analytics + `%` API
+- [x] **Phase 6 (`/frontend`)**: Monthly SVG charts & `%` breakdowns, 4-mode Baki UX, split-bill edit & child lock, clean Manage screen without Archive/Recurring, Zod form validation & error handling
+- [x] **Phase 7 (`/mobile`)**: Synced V2 MVP (`index.tsx` monthly SVG charts & `%`, `add.tsx` 4-mode Baki without Recurring, `transactions.tsx` child split lock, `people.tsx` unique `phone`/`note` display, `accounts.tsx` without Archive/Recurring)

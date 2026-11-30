@@ -24,9 +24,30 @@ export interface ComputedEffects {
   personDelta: number;
 }
 
-const getExtraDirection = (paymentDetails?: IPaymentDetails): string | undefined => {
+const getExtraDirection = (
+  paymentDetails?: IPaymentDetails
+): string | undefined => {
   const direction = paymentDetails?.extraMeta?.direction;
   return typeof direction === 'string' ? direction : undefined;
+};
+
+const isInflowTransaction = (
+  txType: TransactionType,
+  direction?: string
+): boolean => {
+  if (
+    txType === 'income' ||
+    txType === 'refund' ||
+    txType === 'borrow' ||
+    txType === 'baki_take' ||
+    txType === 'repayment_in'
+  ) {
+    return true;
+  }
+  if (txType === 'deposit' && (direction === 'return' || direction === 'in')) {
+    return true;
+  }
+  return false;
 };
 
 export const computeTransactionEffects = (
@@ -134,6 +155,64 @@ export const computeTransactionEffects = (
   };
 };
 
+export const accumulateAccountDeltas = (
+  effectsList: Array<{ effects: ComputedEffects; multiplier: 1 | -1 }>
+): Map<string, number> => {
+  const deltas = new Map<string, number>();
+  for (const item of effectsList) {
+    if (item.effects.accountId && item.effects.accountDelta !== 0) {
+      const id = item.effects.accountId;
+      deltas.set(
+        id,
+        (deltas.get(id) ?? 0) + item.effects.accountDelta * item.multiplier
+      );
+    }
+    if (item.effects.toAccountId && item.effects.toAccountDelta !== 0) {
+      const id = item.effects.toAccountId;
+      deltas.set(
+        id,
+        (deltas.get(id) ?? 0) + item.effects.toAccountDelta * item.multiplier
+      );
+    }
+  }
+  return deltas;
+};
+
+export const assertProjectedWalletBalances = async (
+  userId: string,
+  accountDeltas: Map<string, number>
+): Promise<void> => {
+  const accountIds = Array.from(accountDeltas.entries())
+    .filter(([, delta]) => delta < 0)
+    .map(([id]) => id);
+
+  if (accountIds.length === 0) {
+    return;
+  }
+
+  const accounts = await Account.find({
+    _id: { $in: accountIds },
+    userId,
+  });
+
+  const accountMap = new Map(accounts.map((acc) => [acc._id.toString(), acc]));
+
+  for (const id of accountIds) {
+    const acc = accountMap.get(id);
+    if (!acc) {
+      throw new AppError(httpStatus.NOT_FOUND, 'Account not found');
+    }
+    const delta = accountDeltas.get(id) ?? 0;
+    const projectedBalance = acc.balance + delta;
+    if (acc.type !== 'credit_card' && projectedBalance < 0) {
+      throw new AppError(
+        httpStatus.BAD_REQUEST,
+        `Insufficient balance in ${acc.name}`
+      );
+    }
+  }
+};
+
 export const applyTransactionEffects = async (
   userId: string,
   effects: ComputedEffects,
@@ -202,6 +281,25 @@ export const validateTransactionRequirements = (
     );
   }
 
+  if (tx.feeAmount < 0) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Fee amount cannot be negative'
+    );
+  }
+
+  const direction = getExtraDirection(tx.paymentDetails);
+  if (
+    isInflowTransaction(tx.txType, direction) &&
+    tx.feeAmount > 0 &&
+    tx.feeAmount >= tx.amount
+  ) {
+    throw new AppError(
+      httpStatus.BAD_REQUEST,
+      'Fee amount must be less than the inflow amount'
+    );
+  }
+
   const requiresAccount: TransactionType[] = [
     'expense',
     'income',
@@ -222,7 +320,7 @@ export const validateTransactionRequirements = (
   if (requiresAccount.includes(tx.txType) && !tx.accountId) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      `accountId is required for ${tx.txType}`
+      `Wallet account is required for ${tx.txType}`
     );
   }
 
@@ -230,7 +328,7 @@ export const validateTransactionRequirements = (
     if (!tx.toAccountId) {
       throw new AppError(
         httpStatus.BAD_REQUEST,
-        'toAccountId is required for transfer'
+        'Destination account is required for transfer'
       );
     }
     if (tx.accountId && tx.accountId.toString() === tx.toAccountId.toString()) {
@@ -255,7 +353,7 @@ export const validateTransactionRequirements = (
   if (requiresPerson.includes(tx.txType) && !tx.personId) {
     throw new AppError(
       httpStatus.BAD_REQUEST,
-      `personId is required for ${tx.txType}`
+      `Person selection is required for ${tx.txType}`
     );
   }
 };

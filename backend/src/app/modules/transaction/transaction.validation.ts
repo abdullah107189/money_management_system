@@ -20,7 +20,7 @@ const splitItemSchema = z.object({
 export const createTransactionSchema = z.object({
   txType: z.enum(TRANSACTION_TYPES),
   amount: z.number().finite().min(0, 'Amount cannot be negative'),
-  feeAmount: z.number().finite().min(0).default(0),
+  feeAmount: z.number().finite().min(0, 'Fee cannot be negative').default(0),
   accountId: objectIdSchema.optional(),
   toAccountId: objectIdSchema.optional(),
   categoryId: objectIdSchema.optional(),
@@ -46,6 +46,7 @@ export const updateTransactionSchema = z
     note: z.string().trim().max(1000).optional(),
     txDate: z.coerce.date().optional(),
     paymentDetails: paymentDetailsSchema,
+    splits: z.array(splitItemSchema).optional(),
     direction: z.string().trim().optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {

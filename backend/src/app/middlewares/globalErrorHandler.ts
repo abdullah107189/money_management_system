@@ -29,9 +29,10 @@ export const globalErrorHandler = (
       path: issue.path.join('.'),
       message: issue.message,
     }));
+    const readableMessage = details[0]?.message || 'Validation failed';
     res.status(httpStatus.BAD_REQUEST).json({
       success: false,
-      message: 'Validation failed',
+      message: readableMessage,
       details,
     });
     return;

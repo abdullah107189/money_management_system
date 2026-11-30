@@ -6,6 +6,7 @@ import { AnalyticsServices } from './analytics.service';
 
 const getSummary = catchAsync(async (req: Request, res: Response) => {
   const query = req.query as unknown as {
+    month?: string;
     startDate?: Date;
     endDate?: Date;
   };
