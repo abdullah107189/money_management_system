@@ -9,7 +9,19 @@ This monorepo is a full-stack Personal Accounting & Baki Management system with 
 
 ## How Agents Must Work in This Repo
 1. **Read the Docs First**: Before making structural changes, check `MASTER_PLAN.md`, `RULE.md`, `DESIGN.md`, and the Live Status Board below.
-2. **Always Maintain the Live Status Board in `AGENT.md`**:
+2. **⚠️ MANDATORY DATABASE DELETION FIREWALL (NEVER DELETE DB DATA WITHOUT 3 SEPARATE SPECIAL CONFIRMATIONS)**:
+   - If the user EVER asks to delete, drop, clear, wipe, or remove ANY user, collection, or records from MongoDB (including requests phrased casually like *"delete demo data"*):
+     1. **NEVER delete on the 1st or 2nd turn.** You MUST stop and obtain **AT LEAST THREE (3) separate, explicit user confirmations across 3 consecutive turns** (`1/3`, `2/3`, `3/3`) before executing any `deleteOne`, `deleteMany`, `drop`, or destructive DB script.
+     2. **Use a Special, Unmistakable High-Alert Banner Every Time (NOT a normal casual question):** Every confirmation message MUST stand out visually with a unique warning header and exact impact details so the user immediately recognizes that real database records are about to be permanently deleted and can cancel (`NO` / `না`):
+        - Turn 1: `🚨⛔【 DB DELETION FIREWALL — CONFIRMATION 1 / 3 】⛔🚨`
+        - Turn 2: `🚨⛔【 DB DELETION FIREWALL — CONFIRMATION 2 / 3 】⛔🚨`
+        - Turn 3: `☢️🛑【 FINAL DB WIPE LOCK — CONFIRMATION 3 / 3 】🛑☢️`
+     3. Inside EVERY confirmation alert, explicitly list:
+        - Target **Database name** & **Collection names**
+        - Exact **User/Email** and **Document counts** that will be destroyed
+        - Ask whether the user wants to **transfer/migrate or export a JSON backup** instead of deleting.
+     4. If the user says `No` / `না` / hesitates at any step, **abort immediately**. Even after 3/3 confirmations, dump a local JSON backup into scratch before running the delete.
+3. **Always Maintain the Live Status Board in `AGENT.md`**:
    - Every time a feature, business rule, bugfix, or phase is **confirmed**, **completed**, or **left pending**, agents MUST update the **Live Progress & Status Board** section at the bottom of `AGENT.md`.
    - Never start implementing unconfirmed accounting/business-rule changes before confirming the exact behavior with the user and recording it in `MASTER_PLAN.md` + `AGENT.md`.
 3. **Backend-First Source of Truth & Modular Structure**:
